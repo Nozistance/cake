@@ -1,5 +1,6 @@
 import sys, json, os, shutil, subprocess, urllib.request, time, atexit, tempfile
 import yt_dlp
+from yt_dlp.networking import Request
 
 def _log(*a):
     print('[cake.py]', *a, file=sys.stderr, flush=True)
@@ -91,6 +92,19 @@ def _path(y, res):
 def _size(d):
     return d.get('filesize') or d.get('filesize_approx') or 0
 
+def _probe(ydl, f):
+    # Some extractors (VK, direct links) omit filesize; a HEAD gives Content-Length cheaply.
+    if _size(f) or f.get('fragments') or f.get('protocol') not in ('http', 'https') or not f.get('url'):
+        return _size(f)
+    try:
+        r = ydl.urlopen(Request(f['url'], method='HEAD', headers=f.get('http_headers')))
+        try:
+            return int(r.headers.get('Content-Length') or 0)
+        finally:
+            r.close()
+    except Exception:
+        return 0
+
 def _thumb_url(info):
     for t in reversed(info.get('thumbnails') or []):
         u = t.get('url') or ''
@@ -163,11 +177,6 @@ def _extract(y, url, download):
             _log('extract: transient extractor error, retry', attempt, 'of', _EXTRACT_TRIES)
             time.sleep(1.5 * attempt)
 
-def download(url, fmt, outtmpl):
-    opts = dict(_BASE, format=fmt, outtmpl=outtmpl, progress_hooks=_mk_hooks())
-    with yt_dlp.YoutubeDL(opts) as y:
-        return _saved(_ensure_h264(_path(y, _extract(y, url, True))))
-
 def info(url):
     with yt_dlp.YoutubeDL(dict(_BASE, skip_download=True)) as y:
         data = _extract(y, url, False)
@@ -203,7 +212,7 @@ def sizes(info_json, selectors_json):
             sel = list(ydl.build_format_selector(fmt)(dict(ctx)))
             chosen = sel[0] if sel else None
             rf = chosen.get('requested_formats') if chosen else None
-            out[k] = sum(_size(f) for f in rf) if rf else (_size(chosen) if chosen else 0)
+            out[k] = sum(_probe(ydl, f) for f in rf) if rf else (_probe(ydl, chosen) if chosen else 0)
         except Exception:
             out[k] = 0
     return json.dumps(out)
@@ -246,7 +255,6 @@ def audio_info(info_json, outtmpl):
 _OPS = {
     'info':          lambda r: info(r['url']),
     'sizes':         lambda r: sizes(r['info'], r['selectors']),
-    'download':      lambda r: download(r['url'], r['fmt'], r['outtmpl']),
     'download_info': lambda r: download_info(r['info'], r['fmt'], r['outtmpl']),
     'audio_info':    lambda r: audio_info(r['info'], r['outtmpl']),
 }

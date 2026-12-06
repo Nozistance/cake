@@ -1,4 +1,2 @@
-.cpcache/
-.idea/
 target/
-resources/cake/__pycache__/
+.idea/
