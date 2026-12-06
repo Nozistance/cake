@@ -1,4 +1,4 @@
-import sys, json, os, shutil, subprocess, urllib.request, time, atexit, tempfile
+import sys, json, os, shutil, subprocess, urllib.request, time, atexit, tempfile, http.cookiejar
 import yt_dlp
 from yt_dlp.networking import Request
 
@@ -69,8 +69,17 @@ _cachedir = os.environ.get('YTDLP_CACHEDIR')
 if _cachedir:
     _BASE['cachedir'] = _cachedir
 
+def _cookies_ok(path):
+    # An empty or non-Netscape file makes yt-dlp raise on every YoutubeDL close, even for requests that need no cookies.
+    try:
+        http.cookiejar.MozillaCookieJar(path).load(ignore_discard=True, ignore_expires=True)
+        return True
+    except Exception as e:
+        _log('cookies file unusable, running without cookies', repr(path), repr(e))
+        return False
+
 _cookies_src = os.environ.get('YTDLP_COOKIES')
-if _cookies_src and os.path.isfile(_cookies_src):
+if _cookies_src and os.path.isfile(_cookies_src) and _cookies_ok(_cookies_src):
     # yt-dlp rewrites the cookiefile on close, so work on a per-process copy and keep the mounted file read-only.
     _fd, _cookies_tmp = tempfile.mkstemp(suffix='.txt')
     os.close(_fd)
@@ -78,7 +87,7 @@ if _cookies_src and os.path.isfile(_cookies_src):
     atexit.register(os.remove, _cookies_tmp)
     _BASE['cookiefile'] = _cookies_tmp
 elif _cookies_src:
-    _log('YTDLP_COOKIES set but file not found, running without cookies', repr(_cookies_src))
+    _log('YTDLP_COOKIES set but file missing or unusable, running without cookies', repr(_cookies_src))
 if shutil.which('aria2c'):
     _BASE['external_downloader'] = {'default': 'aria2c'}
     _BASE['external_downloader_args'] = {'aria2c': ['-x16', '-s16', '-k1M', '--summary-interval=0',
