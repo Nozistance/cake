@@ -125,11 +125,6 @@ impl Tg {
             .await
     }
 
-    pub async fn send_photo(&self, chat: i64, options: Value, file: &Path) -> Result<Value> {
-        self.send_file("sendPhoto", "photo", chat, options, file, None)
-            .await
-    }
-
     /// Local-files mode sends a `file://` reference into the shared volume;
     /// otherwise the file is uploaded as multipart.
     async fn send_file(
