@@ -14,7 +14,16 @@ import sys
 
 from spotdl.providers.audio.base import AudioProvider
 
-AudioProvider.get_views = lambda self, url: 0  # noqa: ARG005
+
+def _best_result(self, results):
+    # spotdl's get_best_result leaves its loop variable pointing at the last
+    # candidate scored within 8 points of the best; when every view count is 0
+    # it returns exactly that one - the worst match in the band. With views off,
+    # the score alone decides, and it is also the score checked against 80.
+    return max(results.items(), key=lambda item: item[1])
+
+
+AudioProvider.get_best_result = _best_result
 
 if "url" in sys.argv:
     _original = AudioProvider.get_download_metadata

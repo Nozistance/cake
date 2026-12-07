@@ -73,16 +73,25 @@ pub struct App {
     file_dir: PathBuf,
     /// Max file size in bytes (FILE_LIMIT_KB * 1024).
     limit: u64,
+    /// Yandex Music bridge: (base URL, shared secret). None = spotdl → yt-dlp.
+    ym: Option<(String, String)>,
     cache: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 impl App {
-    pub fn new(tg: Tg, dl: Dl, file_dir: PathBuf, limit: u64) -> Self {
+    pub fn new(
+        tg: Tg,
+        dl: Dl,
+        file_dir: PathBuf,
+        limit: u64,
+        ym: Option<(String, String)>,
+    ) -> Self {
         Self {
             tg,
             dl,
             file_dir,
             limit,
+            ym,
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -320,6 +329,7 @@ async fn spotify(app: Arc<App>, chat: i64, mid: i64, url: &str, opts: &Value) ->
     res
 }
 
+#[derive(Clone)]
 struct SpotifySong {
     title: String,
     artist: String,
@@ -328,6 +338,85 @@ struct SpotifySong {
     track: u64,
     url: String,
     cover: Option<String>,
+}
+
+/// Rejects a resolved video that is obviously not the Spotify track: stems,
+/// covers, live or alternate uploads, or a duration that does not fit.
+fn spotify_mismatch(info: &Value, song: &SpotifySong) -> Option<String> {
+    let title = info["title"]
+        .as_str()
+        .or_else(|| info["track"].as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let uploader = info["uploader"]
+        .as_str()
+        .or_else(|| info["channel"].as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let name = song.title.to_lowercase();
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let yt_words: Vec<String> = [words(&title), words(&uploader)].concat();
+    let name_words = words(&name);
+    const BAD: &[&str] = &[
+        "live",
+        "instrumental",
+        "karaoke",
+        "cover",
+        "remix",
+        "slowed",
+        "nightcore",
+        "acapella",
+        "minus",
+        "stem",
+        "stems",
+        "piano",
+        "reverb",
+        "8d",
+        "sped",
+        "fortnite",
+        "alternate",
+    ];
+    if let Some(w) = BAD
+        .iter()
+        .find(|w| yt_words.iter().any(|t| t == *w) && !name_words.iter().any(|t| t == *w))
+    {
+        return Some((*w).to_string());
+    }
+    for w in ["минус", "караоке", "кавер", "ремикс", "стем"] {
+        if (title.contains(w) || uploader.contains(w)) && !name.contains(w) {
+            return Some(w.to_string());
+        }
+    }
+    for phrase in [
+        "no drums",
+        "bass only",
+        "drums only",
+        "backing track",
+        "piano roll",
+    ] {
+        if (title.contains(phrase) || uploader.contains(phrase)) && !name.contains(phrase) {
+            return Some(phrase.to_string());
+        }
+    }
+    if let Some(live) = info["live_status"].as_str()
+        && !live.is_empty()
+        && live != "not_live"
+        && !name_words.iter().any(|t| t == "live")
+    {
+        return Some(live.to_string());
+    }
+    let actual = info["duration"].as_f64().unwrap_or_default();
+    if let (Some(expected), true) = (song.duration, actual > 0.0)
+        && (actual - expected as f64).abs() > 10.0
+    {
+        return Some(format!("duration {actual:.0}s vs {expected}s"));
+    }
+    None
 }
 
 fn spotify_creds() -> Option<(String, String)> {
@@ -416,7 +505,10 @@ async fn spotify_resolve(
     creds: Option<&(String, String)>,
 ) -> Result<String> {
     let mut cmd = Command::new(bin);
-    cmd.args(["url", track_url]).kill_on_drop(true);
+    // Search only verified artists: fan uploads, stems ("drums only", "bass only"),
+    // covers and "alternate versions" are not verified and were being sent as the track.
+    cmd.args(["url", track_url, "--only-verified-results"])
+        .kill_on_drop(true);
     add_official(&mut cmd, creds);
     let out = timeout(SPOTIFY_URL_TIMEOUT, cmd.output())
         .await
@@ -428,6 +520,36 @@ async fn spotify_resolve(
         .find(|l| l.starts_with("http") && !l.contains("open.spotify.com"))
         .map(str::to_string)
         .ok_or_else(|| anyhow!("spotdl url: {}", tail(&out.stderr)))
+}
+
+/// Fetches one track from the Yandex Music bridge into `dest`.
+async fn ym_fetch(
+    http: &reqwest::Client,
+    base: &str,
+    secret: &str,
+    song: &SpotifySong,
+    dest: &Path,
+) -> Result<()> {
+    let res = http
+        .post(format!("{}/track", base.trim_end_matches('/')))
+        .header("x-secret", secret)
+        .json(&json!({
+            "title": song.title,
+            "artist": song.artist,
+            "duration_s": song.duration,
+        }))
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await?;
+    let status = res.status();
+    if !status.is_success() {
+        bail!(
+            "ym-proxy {status}: {}",
+            res.text().await.unwrap_or_default()
+        );
+    }
+    fs::write(dest, res.bytes().await?)?;
+    Ok(())
 }
 
 /// Downloads the cover and scales it to Telegram's 320x320 thumbnail limit.
@@ -481,62 +603,8 @@ async fn spotify_inner(
     };
     app.tg.edit_text(chat, mid, json!({}), &status).await?;
 
-    let sem = Arc::new(Semaphore::new(SPOTIFY_SLOTS));
-    let outtmpl = format!("{}/%(title)s.%(ext)s", dir.display());
-    let mut set = JoinSet::new();
-    for (idx, song) in songs.iter().enumerate() {
-        let cmd_bin = bin.clone();
-        let creds = creds.clone();
-        let task_app = app.clone();
-        let outtmpl = outtmpl.clone();
-        let track_url = song.url.clone();
-        let sem = sem.clone();
-        set.spawn(async move {
-            let _permit = sem
-                .acquire_owned()
-                .await
-                .map_err(|_| anyhow!("spotify semaphore closed"))?;
-            let yt = spotify_resolve(&cmd_bin, &track_url, creds.as_ref()).await?;
-            let info = task_app.dl.info(&yt).await?;
-            let out = task_app.dl.audio_info(&info, &outtmpl, None).await?;
-            anyhow::Ok((idx, out))
-        });
-    }
-
-    let mut results: Vec<Option<Value>> = (0..total).map(|_| None).collect();
-    let mut done = 0;
-    let mut skipped = 0;
-    let mut last_err = None;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok((idx, out))) => {
-                results[idx] = Some(out);
-                done += 1;
-                let _ = app
-                    .tg
-                    .edit_text(chat, mid, json!({}), &format!("Скачано {done} из {total}"))
-                    .await;
-            }
-            Ok(Err(e)) => {
-                skipped += 1;
-                tracing::warn!(error = %e, "spotify track failed");
-                last_err = Some(e);
-            }
-            Err(e) => {
-                skipped += 1;
-                tracing::warn!(error = %e, "spotify task failed");
-                last_err = Some(anyhow!("{e}"));
-            }
-        }
-    }
-    if done == 0 {
-        return Err(last_err.unwrap_or_else(|| anyhow!("ни один трек не скачался")));
-    }
-
-    app.tg.delete_text(chat, mid).await?;
-    if url.contains("/album/")
-        && let Some(cover) = &cover
-    {
+    let album = url.contains("/album/");
+    if album && let Some(cover) = &cover {
         keep_action(
             &app.tg,
             chat,
@@ -545,34 +613,177 @@ async fn spotify_inner(
         )
         .await?;
     }
-    for (song, out) in songs.iter().zip(results) {
-        let Some(out) = out else { continue };
-        let audio = PathBuf::from(out["audio"].as_str().unwrap_or_default());
-        let yt_thumb = out["thumb"].as_str().map(PathBuf::from);
-        let thumb = cover.as_deref().or(yt_thumb.as_deref());
-        let mut meta = opts.clone();
-        meta["title"] = json!(song.title);
-        if !song.artist.is_empty() {
-            meta["performer"] = json!(song.artist);
+    // Album tracks are not replies to the link; a single track stays a reply.
+    let audio_opts = if album {
+        json!({"disable_notification": true})
+    } else {
+        opts.clone()
+    };
+
+    let sem = Arc::new(Semaphore::new(SPOTIFY_SLOTS));
+    let outtmpl = format!("{}/%(title)s.%(ext)s", dir.display());
+    let http = reqwest::Client::new();
+    let mut set = JoinSet::new();
+    for (idx, song) in songs.iter().enumerate() {
+        let cmd_bin = bin.clone();
+        let creds = creds.clone();
+        let task_app = app.clone();
+        let outtmpl = outtmpl.clone();
+        let track_url = song.url.clone();
+        let song = song.clone();
+        let sem = sem.clone();
+        let http = http.clone();
+        let dir = dir.to_path_buf();
+        set.spawn(async move {
+            let res = async {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow!("spotify semaphore closed"))?;
+                if let Some((base, secret)) = &task_app.ym {
+                    let dest = dir.join(format!("{idx}.mp3"));
+                    ym_fetch(&http, base, secret, &song, &dest).await?;
+                    return Ok(json!({"audio": dest}));
+                }
+                let yt = spotify_resolve(&cmd_bin, &track_url, creds.as_ref()).await?;
+                let info_json = task_app.dl.info(&yt).await?;
+                let info: Value = serde_json::from_str(&info_json)?;
+                if let Some(reason) = spotify_mismatch(&info, &song) {
+                    bail!("wrong upload ({reason}): {yt}");
+                }
+                task_app.dl.audio_info(&info_json, &outtmpl, None).await
+            }
+            .await;
+            (idx, res)
+        });
+    }
+
+    let mut results: Vec<Option<Value>> = (0..total).map(|_| None).collect();
+    let mut failed = vec![false; total];
+    let mut done = 0;
+    let mut skipped = 0;
+    let mut last_err = None;
+    let mut next = 0;
+    let mut sent = 0;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, Ok(out))) => {
+                results[idx] = Some(out);
+                done += 1;
+            }
+            Ok((idx, Err(e))) => {
+                failed[idx] = true;
+                tracing::warn!(error = %e, "spotify track failed");
+                last_err = Some(e);
+            }
+            Err(e) => {
+                // The task's index is lost with it; the slot is marked failed below.
+                tracing::warn!(error = %e, "spotify task failed");
+                last_err = Some(anyhow!("{e}"));
+            }
         }
-        if let Some(d) = song.duration {
-            meta["duration"] = json!(d);
-        }
-        keep_action(
-            &app.tg,
+        let _ = app
+            .tg
+            .edit_text(chat, mid, json!({}), &format!("Скачано {done} из {total}"))
+            .await;
+        // Send whatever is next in album order, even while later tracks still download.
+        sent += send_ready(
+            &app,
             chat,
-            "upload_voice",
-            app.tg.send_audio(chat, meta, &audio, thumb),
+            &songs,
+            &mut results,
+            &failed,
+            &mut next,
+            &audio_opts,
+            cover.as_deref(),
         )
         .await?;
     }
+    for slot in next..total {
+        if results[slot].is_none() && !failed[slot] {
+            failed[slot] = true;
+        }
+    }
+    skipped += failed.iter().filter(|f| **f).count();
+    sent += send_ready(
+        &app,
+        chat,
+        &songs,
+        &mut results,
+        &failed,
+        &mut next,
+        &audio_opts,
+        cover.as_deref(),
+    )
+    .await?;
+    if sent == 0 {
+        return Err(last_err.unwrap_or_else(|| anyhow!("ни один трек не скачался")));
+    }
+
+    app.tg.delete_text(chat, mid).await?;
     if total > 1 {
-        let mut text = format!("Альбом скачан, треков: {done}");
+        let mut text = format!("Альбом скачан, треков: {sent}");
         if skipped > 0 {
             text.push_str(&format!(", пропущено: {skipped}"));
         }
         app.tg.send_text(chat, opts.clone(), &text).await?;
     }
+    Ok(())
+}
+
+/// Sends finished tracks strictly in album order; returns how many were sent.
+#[allow(clippy::too_many_arguments)]
+async fn send_ready(
+    app: &App,
+    chat: i64,
+    songs: &[SpotifySong],
+    results: &mut [Option<Value>],
+    failed: &[bool],
+    next: &mut usize,
+    audio_opts: &Value,
+    cover: Option<&Path>,
+) -> Result<usize> {
+    let mut sent = 0;
+    while *next < songs.len() {
+        if let Some(out) = results[*next].take() {
+            send_spotify_track(app, chat, &songs[*next], audio_opts, out, cover).await?;
+            *next += 1;
+            sent += 1;
+        } else if failed[*next] {
+            *next += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(sent)
+}
+
+async fn send_spotify_track(
+    app: &App,
+    chat: i64,
+    song: &SpotifySong,
+    opts: &Value,
+    out: Value,
+    cover: Option<&Path>,
+) -> Result<()> {
+    let audio = PathBuf::from(out["audio"].as_str().unwrap_or_default());
+    let yt_thumb = out["thumb"].as_str().map(PathBuf::from);
+    let thumb = cover.or(yt_thumb.as_deref());
+    let mut meta = opts.clone();
+    meta["title"] = json!(song.title);
+    if !song.artist.is_empty() {
+        meta["performer"] = json!(song.artist);
+    }
+    if let Some(d) = song.duration {
+        meta["duration"] = json!(d);
+    }
+    keep_action(
+        &app.tg,
+        chat,
+        "upload_voice",
+        app.tg.send_audio(chat, meta, &audio, thumb),
+    )
+    .await?;
     Ok(())
 }
 
@@ -773,6 +984,51 @@ mod tests {
         );
         assert_eq!(classify("youtube.com/x"), None);
         assert_eq!(classify("see https://youtu.be/x"), None);
+    }
+
+    #[test]
+    fn spotify_mismatch_rejects_wrong_uploads() {
+        let song = SpotifySong {
+            title: "Garbage".into(),
+            artist: "Twenty One Pilots".into(),
+            duration: Some(196),
+            disc: 1,
+            track: 1,
+            url: String::new(),
+            cover: None,
+        };
+        let base = || {
+            json!({"title": "Twenty One Pilots - Garbage",
+                   "uploader": "Twenty One Pilots - Topic",
+                   "duration": 196})
+        };
+        assert_eq!(spotify_mismatch(&base(), &song), None);
+
+        let mut v = base();
+        v["title"] = json!("Bass Only – Garbage");
+        assert!(spotify_mismatch(&v, &song).is_some());
+
+        let mut v = base();
+        v["title"] = json!("Garbage (Live)");
+        assert!(spotify_mismatch(&v, &song).is_some());
+
+        // "Oliver" contains the letters of "live"; a token check must not fire.
+        let mut v = base();
+        v["uploader"] = json!("Oliver Tree");
+        assert_eq!(spotify_mismatch(&v, &song), None);
+
+        let mut v = base();
+        v["duration"] = json!(300);
+        assert!(spotify_mismatch(&v, &song).is_some());
+
+        // A live release is fine when Spotify itself says it is live.
+        let live = SpotifySong {
+            title: "Garbage (Live)".into(),
+            ..song.clone()
+        };
+        let mut v = base();
+        v["title"] = json!("Garbage (Live)");
+        assert_eq!(spotify_mismatch(&v, &live), None);
     }
 
     #[test]

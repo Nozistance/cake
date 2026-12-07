@@ -10,7 +10,7 @@ RUN apk add --no-cache musl-dev cmake make perl
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir src && echo 'fn main() {}' > src/main.rs \
- && cargo build --release --locked \
+ && { cargo build --release --locked 2>/tmp/deps.log || { cat /tmp/deps.log; exit 1; }; } \
  && rm -rf src
 
 COPY src src
@@ -20,6 +20,7 @@ COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     find src -type f -exec touch {} + \
  && cargo build --release --locked \
+ && grep -aq "BOT_TOKEN is not set" target/release/cake \
  && cp target/release/cake /cake
 
 FROM alpine:3

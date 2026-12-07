@@ -61,12 +61,19 @@ async fn main() -> Result<()> {
         env_or("PYTHON_BIN", "/opt/venv/bin/python3"),
         env_or("YTDLP_SCRIPT", "python/ytdlp.py").into(),
     )?;
+    let ym = match (env::var("YM_PROXY_URL"), env::var("YM_PROXY_SECRET")) {
+        (Ok(url), Ok(secret)) if !url.is_empty() && !secret.is_empty() => Some((url, secret)),
+        _ => None,
+    };
+    if ym.is_none() {
+        tracing::info!("YM_PROXY_URL not set, Spotify audio comes from spotdl → yt-dlp");
+    }
 
     tracing::info!(dir = %file_dir_s, "Clearing leftover files");
     clear_dir(&file_dir)?;
 
     let tg = tg::Tg::new(&api, &token, local_files, file_dir.clone(), remote_dir);
-    let app = Arc::new(bot::App::new(tg.clone(), dl, file_dir, limit_kb * 1024));
+    let app = Arc::new(bot::App::new(tg.clone(), dl, file_dir, limit_kb * 1024, ym));
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!(port, "Starting server");
