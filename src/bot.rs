@@ -141,6 +141,23 @@ fn tracks_word(n: usize) -> &'static str {
     }
 }
 
+fn album_caption(song: &SpotifySong, total: usize) -> String {
+    let mut details = Vec::new();
+    let artist = song.album_artist.as_deref().unwrap_or(song.artist.as_str());
+    if !artist.is_empty() {
+        details.push(artist.to_string());
+    }
+    if let Some(year) = song.year {
+        details.push(year.to_string());
+    }
+    details.push(format!("{total} {}", tracks_word(total)));
+    let details = details.join(" · ");
+    match song.album.as_deref().filter(|t| !t.is_empty()) {
+        Some(title) => format!("{title}\n{details}"),
+        None => details,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Youtube,
@@ -427,7 +444,7 @@ async fn ym_metadata(
         );
     }
     let body: Value = res.json().await?;
-    let songs: Vec<SpotifySong> = body["songs"]
+    let mut songs: Vec<SpotifySong> = body["songs"]
         .as_array()
         .ok_or_else(|| anyhow!("ym-proxy: no songs"))?
         .iter()
@@ -435,6 +452,14 @@ async fn ym_metadata(
         .collect();
     if songs.is_empty() {
         bail!("ym-proxy: empty track list");
+    }
+    let album = body["title"].as_str().map(str::to_string);
+    let album_artist = body["artist"].as_str().map(str::to_string);
+    let year = body["year"].as_u64();
+    for song in &mut songs {
+        song.album.clone_from(&album);
+        song.album_artist.clone_from(&album_artist);
+        song.year = year;
     }
     Ok(songs)
 }
@@ -449,6 +474,9 @@ fn ym_song(v: &Value) -> Option<SpotifySong> {
         url: String::new(),
         cover: v["cover_url"].as_str().map(str::to_string),
         ym_id: v["id"].as_str().map(str::to_string),
+        album: None,
+        album_artist: None,
+        year: None,
     })
 }
 
@@ -463,6 +491,9 @@ struct SpotifySong {
     cover: Option<String>,
     /// Yandex Music id when the input was a Yandex link; None for Spotify.
     ym_id: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    year: Option<u64>,
 }
 
 /// Rejects a resolved video that is obviously not the Spotify track: stems,
@@ -593,6 +624,9 @@ fn spotify_songs(json: &str) -> Result<Vec<SpotifySong>> {
                 url: v["url"].as_str()?.to_string(),
                 cover: v["cover_url"].as_str().map(str::to_string),
                 ym_id: None,
+                album: v["album_name"].as_str().map(str::to_string),
+                album_artist: v["album_artist"].as_str().map(str::to_string),
+                year: v["year"].as_u64(),
             })
         })
         .collect();
@@ -738,12 +772,20 @@ async fn music_send(
         Some(u) => fetch_cover(u, dir).await,
         None => None,
     };
+    let mut status_deleted = false;
     if album && let Some(cover) = &cover {
+        // Hide the "Ищу альбом…" status before the cover and the tracks.
+        app.tg.delete_text(chat, mid).await?;
+        status_deleted = true;
+        let photo_opts = match songs.first() {
+            Some(song) => json!({"caption": album_caption(song, total)}),
+            None => json!({}),
+        };
         keep_action(
             &app.tg,
             chat,
             "upload_photo",
-            app.tg.send_photo(chat, json!({}), cover),
+            app.tg.send_photo(chat, photo_opts, cover),
         )
         .await?;
     }
@@ -796,7 +838,6 @@ async fn music_send(
 
     let mut results: Vec<Option<Value>> = (0..total).map(|_| None).collect();
     let mut failed = vec![false; total];
-    let mut done = 0;
     let mut skipped = 0;
     let mut last_err = None;
     let mut next = 0;
@@ -805,7 +846,6 @@ async fn music_send(
         match joined {
             Ok((idx, Ok(out))) => {
                 results[idx] = Some(out);
-                done += 1;
             }
             Ok((idx, Err(e))) => {
                 failed[idx] = true;
@@ -817,12 +857,6 @@ async fn music_send(
                 tracing::warn!(error = %e, "music task failed");
                 last_err = Some(anyhow!("{e}"));
             }
-        }
-        if total > 1 {
-            let _ = app
-                .tg
-                .edit_text(chat, mid, json!({}), &format!("Скачано {done} из {total}"))
-                .await;
         }
         // Send whatever is next in album order, even while later tracks still download.
         sent += send_ready(
@@ -858,9 +892,11 @@ async fn music_send(
         return Err(last_err.unwrap_or_else(|| anyhow!("ни один трек не скачался")));
     }
 
-    app.tg.delete_text(chat, mid).await?;
-    if total > 1 {
-        let mut text = format!("Готово: {sent} {}", tracks_word(sent));
+    if !status_deleted {
+        app.tg.delete_text(chat, mid).await?;
+    }
+    if album {
+        let mut text = "Ну вроде все".to_string();
         if skipped > 0 {
             text.push_str(&format!(" · {skipped} не нашлось"));
         }
@@ -1171,6 +1207,30 @@ mod tests {
     }
 
     #[test]
+    fn album_caption_has_title_artist_year_and_count() {
+        let mut song = SpotifySong {
+            title: "Lose Yourself".into(),
+            artist: "Eminem".into(),
+            duration: Some(320),
+            disc: 1,
+            track: 1,
+            url: String::new(),
+            cover: None,
+            ym_id: None,
+            album: Some("Curtain Call: The Hits".into()),
+            album_artist: Some("Eminem".into()),
+            year: Some(2005),
+        };
+        assert_eq!(
+            album_caption(&song, 24),
+            "Curtain Call: The Hits\nEminem · 2005 · 24 трека"
+        );
+        song.album = None;
+        song.year = None;
+        assert_eq!(album_caption(&song, 1), "Eminem · 1 трек");
+    }
+
+    #[test]
     fn spotify_mismatch_rejects_wrong_uploads() {
         let song = SpotifySong {
             title: "Garbage".into(),
@@ -1181,6 +1241,9 @@ mod tests {
             url: String::new(),
             cover: None,
             ym_id: None,
+            album: None,
+            album_artist: None,
+            year: None,
         };
         let base = || {
             json!({"title": "Twenty One Pilots - Garbage",
@@ -1230,7 +1293,8 @@ mod tests {
             r#"[
               {"name":"B","artist":"X","disc_number":1,"track_number":2,"duration":185,
                "url":"https://open.spotify.com/track/b","cover_url":"https://c/1"},
-              {"name":"A","artists":["Y"],"disc_number":1,"track_number":1,"duration":100.0,
+              {"name":"A","artists":["Y"],"album_name":"Album","album_artist":"AA","year":2005,
+               "disc_number":1,"track_number":1,"duration":100.0,
                "url":"https://open.spotify.com/track/a"}
             ]"#,
         )
@@ -1239,6 +1303,9 @@ mod tests {
         assert_eq!(songs[0].artist, "Y");
         assert_eq!(songs[0].duration, Some(100));
         assert_eq!(songs[0].cover, None);
+        assert_eq!(songs[0].album.as_deref(), Some("Album"));
+        assert_eq!(songs[0].album_artist.as_deref(), Some("AA"));
+        assert_eq!(songs[0].year, Some(2005));
         assert_eq!(songs[1].title, "B");
         assert_eq!(songs[1].duration, Some(185));
         assert_eq!(songs[1].cover.as_deref(), Some("https://c/1"));

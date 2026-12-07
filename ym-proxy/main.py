@@ -113,7 +113,12 @@ def yandex_album(req: IdRequest, x_secret: str | None = Header(None)):
     ]
     if not songs:
         raise HTTPException(status_code=404, detail="nothing available")
-    return {"songs": songs}
+    return {
+        "title": album.title or "",
+        "artist": ", ".join(a.name for a in (album.artists or [])),
+        "year": album.year,
+        "songs": songs,
+    }
 
 
 @app.post("/yandex/audio")
