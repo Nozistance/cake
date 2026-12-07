@@ -128,12 +128,52 @@ fn mb(bytes: f64) -> f64 {
     bytes / 1048576.0
 }
 
+fn tracks_word(n: usize) -> &'static str {
+    let (n100, n10) = (n % 100, n % 10);
+    if (11..=14).contains(&n100) {
+        "треков"
+    } else {
+        match n10 {
+            1 => "трек",
+            2..=4 => "трека",
+            _ => "треков",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Youtube,
     Instagram,
     Spotify,
+    Yandex,
     Generic,
+}
+
+const MUSIC_REFUSAL: &str = "Плейлисты и артисты пока не умею. Кинь трек или альбом.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MusicLink {
+    Track,
+    Album,
+}
+
+/// Track/album id from a Spotify or Yandex Music link; None for playlists, artists, etc.
+fn music_link(text: &str) -> Option<(MusicLink, String)> {
+    let url = url::Url::parse(text).ok()?;
+    let host = url.host_str()?.to_lowercase();
+    if !host.contains("spotify") && !host.contains("music.yandex.") {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    // Spotify intl links look like /intl-de/track/ID.
+    let start = segs.iter().position(|s| *s == "track" || *s == "album")?;
+    match &segs[start..] {
+        ["track", id, ..] => Some((MusicLink::Track, (*id).to_string())),
+        ["album", _, "track", id, ..] => Some((MusicLink::Track, (*id).to_string())),
+        ["album", id, ..] => Some((MusicLink::Album, (*id).to_string())),
+        _ => None,
+    }
 }
 
 fn classify(text: &str) -> Option<Kind> {
@@ -149,6 +189,8 @@ fn classify(text: &str) -> Option<Kind> {
             Kind::Instagram
         } else if host.contains("spotify") {
             Kind::Spotify
+        } else if host.contains("music.yandex.") {
+            Kind::Yandex
         } else {
             Kind::Generic
         },
@@ -218,18 +260,34 @@ async fn message(app: Arc<App>, msg: &Value) -> Result<()> {
     if kind == Kind::Instagram {
         app.tg.send_text(chat, opts.clone(), "С инстой не всегда выходит. Иногда там возрастные ограничения, иногда — приватный аккаунт. Просто предупреждаю").await?;
     }
-    let sent = app
-        .tg
-        .send_text(chat, opts.clone(), "Погодь, ищу видос...")
-        .await?;
+    let link = if matches!(kind, Kind::Spotify | Kind::Yandex) {
+        music_link(url)
+    } else {
+        None
+    };
+    let initial = match (link.as_ref().map(|(l, _)| *l), kind) {
+        (Some(MusicLink::Album), _) => "Ищу альбом…",
+        (Some(MusicLink::Track), _) => "Ищу трек…",
+        (None, Kind::Spotify | Kind::Yandex) => MUSIC_REFUSAL,
+        _ => "Погодь, ищу видос...",
+    };
+    let sent = app.tg.send_text(chat, opts.clone(), initial).await?;
     let mid = sent["result"]["message_id"].as_i64().unwrap_or_default();
     let res = match kind {
         Kind::Youtube => youtube(&app, chat, mid, url).await,
+        Kind::Spotify | Kind::Yandex if link.is_none() => Ok(()),
         Kind::Spotify => spotify(app.clone(), chat, mid, url, &opts).await,
+        Kind::Yandex => yandex(app.clone(), chat, mid, url, &opts).await,
         Kind::Instagram | Kind::Generic => generic(&app, chat, mid, url, &opts).await,
     };
     if let Err(e) = res {
-        notify_fail(&app, chat, mid, opts, &e).await;
+        let fail = match link.as_ref().map(|(l, _)| *l) {
+            Some(MusicLink::Track) => "Не получилось скачать трек :(",
+            Some(MusicLink::Album) => "Не получилось скачать альбом :(",
+            None if matches!(kind, Kind::Spotify | Kind::Yandex) => "Не получилось скачать :(",
+            None => "Сорян, не вышло :(",
+        };
+        notify_fail(&app, chat, mid, opts, &e, fail).await;
     }
     Ok(())
 }
@@ -312,21 +370,86 @@ async fn generic_inner(
 /// Spotify track or album → `spotdl` only resolves links (save + url); the
 /// download goes through the same python/ytdlp.py path as every other source.
 async fn spotify(app: Arc<App>, chat: i64, mid: i64, url: &str, opts: &Value) -> Result<()> {
-    if !(url.contains("/track/") || url.contains("/album/")) {
-        app.tg
-            .edit_text(
-                chat,
-                mid,
-                opts.clone(),
-                "Пока умею только треки и альбомы Spotify, без плейлистов",
-            )
-            .await?;
-        return Ok(());
-    }
     let dir = app.req_dir()?;
     let res = spotify_inner(app.clone(), chat, mid, url, opts, &dir).await;
     let _ = fs::remove_dir_all(&dir);
     res
+}
+
+/// Yandex Music track or album → metadata and audio from the bridge.
+async fn yandex(app: Arc<App>, chat: i64, mid: i64, url: &str, opts: &Value) -> Result<()> {
+    let dir = app.req_dir()?;
+    let res = yandex_inner(app.clone(), chat, mid, url, opts, &dir).await;
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+async fn yandex_inner(
+    app: Arc<App>,
+    chat: i64,
+    mid: i64,
+    url: &str,
+    opts: &Value,
+    dir: &Path,
+) -> Result<()> {
+    let (link, id) = music_link(url).ok_or_else(|| anyhow!("not a Yandex track or album"))?;
+    let (base, secret) = app
+        .ym
+        .as_ref()
+        .ok_or_else(|| anyhow!("YM_PROXY_URL is not set"))?;
+    let songs = ym_metadata(&reqwest::Client::new(), base, secret, &id, link).await?;
+    music_send(app, chat, mid, opts, dir, songs, link == MusicLink::Album).await
+}
+
+async fn ym_metadata(
+    http: &reqwest::Client,
+    base: &str,
+    secret: &str,
+    id: &str,
+    link: MusicLink,
+) -> Result<Vec<SpotifySong>> {
+    let path = match link {
+        MusicLink::Track => "/yandex/track",
+        MusicLink::Album => "/yandex/album",
+    };
+    let res = http
+        .post(format!("{}{path}", base.trim_end_matches('/')))
+        .header("x-secret", secret)
+        .json(&json!({"id": id}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    let status = res.status();
+    if !status.is_success() {
+        bail!(
+            "ym-proxy {status}: {}",
+            res.text().await.unwrap_or_default()
+        );
+    }
+    let body: Value = res.json().await?;
+    let songs: Vec<SpotifySong> = body["songs"]
+        .as_array()
+        .ok_or_else(|| anyhow!("ym-proxy: no songs"))?
+        .iter()
+        .filter_map(ym_song)
+        .collect();
+    if songs.is_empty() {
+        bail!("ym-proxy: empty track list");
+    }
+    Ok(songs)
+}
+
+fn ym_song(v: &Value) -> Option<SpotifySong> {
+    Some(SpotifySong {
+        title: v["title"].as_str()?.to_string(),
+        artist: v["artist"].as_str().unwrap_or_default().to_string(),
+        duration: v["duration_s"].as_i64().filter(|d| *d > 0),
+        disc: v["disc"].as_u64().unwrap_or(1),
+        track: v["track"].as_u64().unwrap_or(u64::MAX),
+        url: String::new(),
+        cover: v["cover_url"].as_str().map(str::to_string),
+        ym_id: v["id"].as_str().map(str::to_string),
+    })
 }
 
 #[derive(Clone)]
@@ -338,6 +461,8 @@ struct SpotifySong {
     track: u64,
     url: String,
     cover: Option<String>,
+    /// Yandex Music id when the input was a Yandex link; None for Spotify.
+    ym_id: Option<String>,
 }
 
 /// Rejects a resolved video that is obviously not the Spotify track: stems,
@@ -467,6 +592,7 @@ fn spotify_songs(json: &str) -> Result<Vec<SpotifySong>> {
                 track: v["track_number"].as_u64().unwrap_or(u64::MAX),
                 url: v["url"].as_str()?.to_string(),
                 cover: v["cover_url"].as_str().map(str::to_string),
+                ym_id: None,
             })
         })
         .collect();
@@ -530,14 +656,21 @@ async fn ym_fetch(
     song: &SpotifySong,
     dest: &Path,
 ) -> Result<()> {
+    let (path, body) = match &song.ym_id {
+        Some(id) => ("/yandex/audio", json!({"id": id})),
+        None => (
+            "/track",
+            json!({
+                "title": song.title,
+                "artist": song.artist,
+                "duration_s": song.duration,
+            }),
+        ),
+    };
     let res = http
-        .post(format!("{}/track", base.trim_end_matches('/')))
+        .post(format!("{}{path}", base.trim_end_matches('/')))
         .header("x-secret", secret)
-        .json(&json!({
-            "title": song.title,
-            "artist": song.artist,
-            "duration_s": song.duration,
-        }))
+        .json(&body)
         .timeout(Duration::from_secs(120))
         .send()
         .await?;
@@ -584,26 +717,27 @@ async fn spotify_inner(
     opts: &Value,
     dir: &Path,
 ) -> Result<()> {
-    app.tg
-        .edit_text(chat, mid, json!({}), "Ищу треки на Spotify…")
-        .await?;
     let bin = env::var("SPOTDL_BIN").unwrap_or_else(|_| "spotdl".into());
     let creds = spotify_creds();
     let songs = spotify_save(&bin, url, dir, creds.as_ref()).await?;
+    music_send(app, chat, mid, opts, dir, songs, url.contains("/album/")).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn music_send(
+    app: Arc<App>,
+    chat: i64,
+    mid: i64,
+    opts: &Value,
+    dir: &Path,
+    songs: Vec<SpotifySong>,
+    album: bool,
+) -> Result<()> {
     let total = songs.len();
-    let cover = match songs[0].cover.as_deref() {
+    let cover = match songs.first().and_then(|s| s.cover.as_deref()) {
         Some(u) => fetch_cover(u, dir).await,
         None => None,
     };
-
-    let status = if total > 1 {
-        format!("Качаю {total} треков…")
-    } else {
-        "Качаю трек…".to_string()
-    };
-    app.tg.edit_text(chat, mid, json!({}), &status).await?;
-
-    let album = url.contains("/album/");
     if album && let Some(cover) = &cover {
         keep_action(
             &app.tg,
@@ -620,6 +754,8 @@ async fn spotify_inner(
         opts.clone()
     };
 
+    let bin = env::var("SPOTDL_BIN").unwrap_or_else(|_| "spotdl".into());
+    let creds = spotify_creds();
     let sem = Arc::new(Semaphore::new(SPOTIFY_SLOTS));
     let outtmpl = format!("{}/%(title)s.%(ext)s", dir.display());
     let http = reqwest::Client::new();
@@ -673,19 +809,21 @@ async fn spotify_inner(
             }
             Ok((idx, Err(e))) => {
                 failed[idx] = true;
-                tracing::warn!(error = %e, "spotify track failed");
+                tracing::warn!(error = %e, "music track failed");
                 last_err = Some(e);
             }
             Err(e) => {
                 // The task's index is lost with it; the slot is marked failed below.
-                tracing::warn!(error = %e, "spotify task failed");
+                tracing::warn!(error = %e, "music task failed");
                 last_err = Some(anyhow!("{e}"));
             }
         }
-        let _ = app
-            .tg
-            .edit_text(chat, mid, json!({}), &format!("Скачано {done} из {total}"))
-            .await;
+        if total > 1 {
+            let _ = app
+                .tg
+                .edit_text(chat, mid, json!({}), &format!("Скачано {done} из {total}"))
+                .await;
+        }
         // Send whatever is next in album order, even while later tracks still download.
         sent += send_ready(
             &app,
@@ -722,9 +860,9 @@ async fn spotify_inner(
 
     app.tg.delete_text(chat, mid).await?;
     if total > 1 {
-        let mut text = format!("Альбом скачан, треков: {sent}");
+        let mut text = format!("Готово: {sent} {}", tracks_word(sent));
         if skipped > 0 {
-            text.push_str(&format!(", пропущено: {skipped}"));
+            text.push_str(&format!(" · {skipped} не нашлось"));
         }
         app.tg.send_text(chat, opts.clone(), &text).await?;
     }
@@ -823,7 +961,7 @@ async fn callback(app: &App, cq: &Value) -> Result<()> {
     let res = fetch_selected(app, chat, mid, &quality, &info, &dir, reporter.tx.clone()).await;
     reporter.finish().await;
     if let Err(e) = res {
-        notify_fail(app, chat, mid, json!({}), &e).await;
+        notify_fail(app, chat, mid, json!({}), &e, "Сорян, не вышло :(").await;
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -885,9 +1023,8 @@ async fn fetch_selected(
     Ok(())
 }
 
-async fn notify_fail(app: &App, chat: i64, mid: i64, opts: Value, e: &anyhow::Error) {
+async fn notify_fail(app: &App, chat: i64, mid: i64, opts: Value, e: &anyhow::Error, msg: &str) {
     tracing::error!(error = %e, "Download failed");
-    let msg = "Сорян, не вышло :(";
     if app
         .tg
         .edit_text(chat, mid, opts.clone(), msg)
@@ -982,8 +1119,55 @@ mod tests {
             classify("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=x"),
             Some(Kind::Spotify)
         );
+        assert_eq!(
+            classify("https://music.yandex.ru/album/4846?si=x"),
+            Some(Kind::Yandex)
+        );
+        assert_eq!(
+            classify("https://music.yandex.com/track/18860"),
+            Some(Kind::Yandex)
+        );
         assert_eq!(classify("youtube.com/x"), None);
         assert_eq!(classify("see https://youtu.be/x"), None);
+    }
+
+    #[test]
+    fn music_links_map_to_track_or_album() {
+        assert_eq!(
+            music_link("https://open.spotify.com/track/abc?si=1"),
+            Some((MusicLink::Track, "abc".into()))
+        );
+        assert_eq!(
+            music_link("https://open.spotify.com/intl-de/album/def"),
+            Some((MusicLink::Album, "def".into()))
+        );
+        assert_eq!(
+            music_link("https://music.yandex.ru/track/18860"),
+            Some((MusicLink::Track, "18860".into()))
+        );
+        assert_eq!(
+            music_link("https://music.yandex.ru/album/4846"),
+            Some((MusicLink::Album, "4846".into()))
+        );
+        assert_eq!(
+            music_link("https://music.yandex.ru/album/4846/track/18860"),
+            Some((MusicLink::Track, "18860".into()))
+        );
+        assert_eq!(
+            music_link("https://music.yandex.ru/users/u/playlists/1"),
+            None
+        );
+        assert_eq!(music_link("https://open.spotify.com/playlist/abc"), None);
+        assert_eq!(music_link("https://example.com/track/abc"), None);
+    }
+
+    #[test]
+    fn track_word_pluralizes() {
+        assert_eq!(tracks_word(1), "трек");
+        assert_eq!(tracks_word(2), "трека");
+        assert_eq!(tracks_word(5), "треков");
+        assert_eq!(tracks_word(11), "треков");
+        assert_eq!(tracks_word(21), "трек");
     }
 
     #[test]
@@ -996,6 +1180,7 @@ mod tests {
             track: 1,
             url: String::new(),
             cover: None,
+            ym_id: None,
         };
         let base = || {
             json!({"title": "Twenty One Pilots - Garbage",
