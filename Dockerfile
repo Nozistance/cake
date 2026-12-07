@@ -18,17 +18,23 @@ LABEL org.opencontainers.image.source=https://github.com/Nozistance/cake
 WORKDIR /app
 
 ARG YTDLP_VERSION=2026.8.19
+ARG SPOTDL_VERSION=4.6.0
 
 RUN apk add --no-cache python3 py3-pip ffmpeg ca-certificates nodejs \
  && python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir --upgrade \
       "yt-dlp[default,curl-cffi]==${YTDLP_VERSION}" yt-dlp-ejs bgutil-ytdlp-pot-provider \
  && /opt/venv/bin/python3 -c "import yt_dlp, curl_cffi; print('yt-dlp', yt_dlp.version.__version__, 'curl_cffi', curl_cffi.__version__)" \
+ && python3 -m venv /opt/spotdl \
+ && /opt/spotdl/bin/pip install --no-cache-dir "spotdl==${SPOTDL_VERSION}" yt-dlp-ejs bgutil-ytdlp-pot-provider \
+ && /opt/spotdl/bin/spotdl --version \
  && node -e "if (+process.versions.node.split('.')[0] < 22) throw 'node >= 22 required'" \
  && node --version
 
 COPY --from=build /cake /app/cake
 COPY python/ytdlp.py /app/ytdlp.py
+COPY python/spotdl_no_views.py /app/spotdl_no_views.py
+RUN chmod +x /app/spotdl_no_views.py
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -38,6 +44,7 @@ ENV LANG=C.UTF-8 \
     LOCAL_FILES=true \
     PYTHON_BIN=/opt/venv/bin/python3 \
     YTDLP_SCRIPT=/app/ytdlp.py \
+    SPOTDL_BIN=/app/spotdl_no_views.py \
     PORT=8080
 
 VOLUME ["/assets"]

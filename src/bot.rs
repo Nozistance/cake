@@ -2,19 +2,21 @@ use crate::{
     tg::Tg,
     ytdlp::{Dl, Progress},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
-    fs,
+    env, fs,
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::timeout};
 
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+// An album of ~10 tracks takes ~9 min at ~50 s per track; 30 min leaves room for slow ones.
+const SPOTDL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const BEST_FMT: &str = "bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba/b[ext=mp4]/bv*+ba/b";
 const START_TEXT: &str = "Бот для скачивания коротких глупеньких видосов с\nYT (Shorts), TikTok, Instagram Reels, Facebook, etc.\nПросто кинь сюда ссылку, чтобы получить видос 🙌";
 
@@ -114,6 +116,7 @@ fn mb(bytes: f64) -> f64 {
 enum Kind {
     Youtube,
     Instagram,
+    Spotify,
     Generic,
 }
 
@@ -123,15 +126,13 @@ fn classify(text: &str) -> Option<Kind> {
         return None;
     }
     let host = url::Url::parse(text).ok()?.host_str()?.to_lowercase();
-    // Spotify is not supported; this falls through to the "strange link" reply.
-    if host.contains("spotify") {
-        return None;
-    }
     Some(
         if host.contains("youtube.com") || host.contains("youtu.be") {
             Kind::Youtube
         } else if host.contains("instagram") {
             Kind::Instagram
+        } else if host.contains("spotify") {
+            Kind::Spotify
         } else {
             Kind::Generic
         },
@@ -208,6 +209,7 @@ async fn message(app: &App, msg: &Value) -> Result<()> {
     let mid = sent["result"]["message_id"].as_i64().unwrap_or_default();
     let res = match kind {
         Kind::Youtube => youtube(app, chat, mid, url).await,
+        Kind::Spotify => spotify(app, chat, mid, url, &opts).await,
         Kind::Instagram | Kind::Generic => generic(app, chat, mid, url, &opts).await,
     };
     if let Err(e) = res {
@@ -289,6 +291,184 @@ async fn generic_inner(
     .await?;
     tracing::info!(ok = %resp["ok"], "send-video response");
     Ok(())
+}
+
+/// Spotify track or album → spotdl finds each song on YouTube Music and saves it as mp3.
+async fn spotify(app: &App, chat: i64, mid: i64, url: &str, opts: &Value) -> Result<()> {
+    if !(url.contains("/track/") || url.contains("/album/")) {
+        app.tg
+            .edit_text(
+                chat,
+                mid,
+                opts.clone(),
+                "Пока умею только треки и альбомы Spotify, без плейлистов",
+            )
+            .await?;
+        return Ok(());
+    }
+    let dir = app.req_dir()?;
+    let res = spotify_inner(app, chat, mid, url, opts, &dir).await;
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+async fn spotify_inner(
+    app: &App,
+    chat: i64,
+    mid: i64,
+    url: &str,
+    opts: &Value,
+    dir: &Path,
+) -> Result<()> {
+    app.tg
+        .edit_text(chat, mid, json!({}), "Качаю с Spotify…")
+        .await?;
+    let bin = env::var("SPOTDL_BIN").unwrap_or_else(|_| "spotdl".into());
+    let bgutil =
+        env::var("BGUTIL_BASE_URL").unwrap_or_else(|_| "http://bgutil-provider:4416".into());
+    let creds = match (
+        env::var("SPOTIFY_CLIENT_ID"),
+        env::var("SPOTIFY_CLIENT_SECRET"),
+    ) {
+        (Ok(id), Ok(secret)) if !id.is_empty() && !secret.is_empty() => Some((id, secret)),
+        _ => None,
+    };
+    let run = Command::new(&bin)
+        .args(spotdl_args(url, dir, &bgutil, creds.as_ref()))
+        .kill_on_drop(true)
+        .output();
+    let out = timeout(SPOTDL_TIMEOUT, run)
+        .await
+        .map_err(|_| anyhow!("spotdl timed out"))??;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "spotdl exited {:?}: {}",
+            out.status.code(),
+            err.lines().last().unwrap_or_default()
+        );
+    }
+    let mut files: Vec<(u32, PathBuf)> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "mp3"))
+        .map(|p| (track_no(&p), p))
+        .collect();
+    if files.is_empty() {
+        bail!("spotdl wrote no mp3 (track not found on YouTube Music?)");
+    }
+    files.sort();
+    app.tg.delete_text(chat, mid).await?;
+    if let Some(cover) = extract_cover(&files[0].1, dir).await {
+        keep_action(
+            &app.tg,
+            chat,
+            "upload_photo",
+            app.tg.send_photo(chat, json!({}), &cover),
+        )
+        .await?;
+    }
+    let total = files.len();
+    for (_, file) in files {
+        let (performer, title) = artist_title(&file);
+        let mut meta = opts.clone();
+        meta["title"] = json!(title);
+        if !performer.is_empty() {
+            meta["performer"] = json!(performer);
+        }
+        keep_action(
+            &app.tg,
+            chat,
+            "upload_voice",
+            app.tg.send_audio(chat, meta, &file, None),
+        )
+        .await?;
+    }
+    if total > 1 {
+        app.tg
+            .send_text(
+                chat,
+                opts.clone(),
+                &format!("Альбом скачан, треков: {total}"),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Arguments for `spotdl download`. The bgutil PO-token provider is required on
+/// servers, or YouTube asks for a sign-in. Official Spotify credentials skip the
+/// anonymous client's per-call bootstrap, which costs several seconds per track.
+fn spotdl_args(
+    url: &str,
+    dir: &Path,
+    bgutil: &str,
+    creds: Option<&(String, String)>,
+) -> Vec<String> {
+    let out = dir.join("{track-number}. {artists} - {title}.{output-ext}");
+    let mut args: Vec<String> = vec![
+        "download".into(),
+        url.into(),
+        // `--lyrics` with no providers turns lyrics off; the default lookup adds ~20s per track.
+        "--lyrics".into(),
+        "--audio".into(),
+        "youtube-music".into(),
+        "--format".into(),
+        "mp3".into(),
+        "--bitrate".into(),
+        "128k".into(),
+        "--yt-dlp-args".into(),
+        format!(
+            "--extractor-args youtubepot-bgutilhttp:base_url={bgutil} --remote-components ejs:github"
+        ),
+        "--output".into(),
+        out.to_string_lossy().into_owned(),
+    ];
+    if let Some((id, secret)) = creds {
+        // shortcut: the secret is visible in the process args (root inside the container); move to a spotdl config file if that is not acceptable
+        args.extend([
+            "--use-official-api".into(),
+            "--client-id".into(),
+            id.clone(),
+            "--client-secret".into(),
+            secret.clone(),
+        ]);
+    }
+    args
+}
+
+/// Track number from a `"3. Artist - Title"` filename; unnumbered files sort last.
+fn track_no(p: &Path) -> u32 {
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    numbered(stem).map_or(u32::MAX, |(n, _)| n)
+}
+
+/// Splits `"3. Artist - Title"` into `(performer, title)`. Name only, no tags.
+// shortcut: artist and title come from the filename spotdl wrote; an artist containing " - " splits wrong, read ID3 tags if that shows up
+fn artist_title(p: &Path) -> (&str, &str) {
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let rest = numbered(stem).map_or(stem, |(_, rest)| rest);
+    rest.split_once(" - ").unwrap_or(("", rest))
+}
+
+/// `"3. rest"` → `(3, "rest")`. Only a numeric prefix counts, so `"Dr. Dre"` stays whole.
+fn numbered(stem: &str) -> Option<(u32, &str)> {
+    let (n, rest) = stem.split_once(". ")?;
+    Some((n.parse().ok()?, rest))
+}
+
+/// Pulls the cover that spotdl embedded in the mp3. None when there is no picture.
+async fn extract_cover(mp3: &Path, dir: &Path) -> Option<PathBuf> {
+    let out = dir.join("cover.jpg");
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(mp3)
+        .args(["-an", "-c:v", "copy"])
+        .arg(&out)
+        .status()
+        .await
+        .ok()?
+        .success();
+    (ok && out.exists()).then_some(out)
 }
 
 async fn too_big(app: &App, chat: i64, mid: i64, bytes: f64) -> Result<()> {
@@ -484,7 +664,7 @@ mod tests {
         );
         assert_eq!(
             classify("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=x"),
-            None
+            Some(Kind::Spotify)
         );
         assert_eq!(classify("youtube.com/x"), None);
         assert_eq!(classify("see https://youtu.be/x"), None);
@@ -496,6 +676,46 @@ mod tests {
             &json!({"message": {"text": "/start@cake_bot hi"}})
         ));
         assert!(!is_start(&json!({"message": {"text": "/startx"}})));
+    }
+
+    #[test]
+    fn track_number_orders_and_strips() {
+        let p = Path::new("/d/3. De Staat - THE NOISE.mp3");
+        assert_eq!(track_no(p), 3);
+        assert_eq!(artist_title(p), ("De Staat", "THE NOISE"));
+        // "Dr. Dre" must not be read as track 0, nor lose its "Dr. " prefix
+        let dre = Path::new("/d/Dr. Dre - X.mp3");
+        assert_eq!(track_no(dre), u32::MAX);
+        assert_eq!(artist_title(dre), ("Dr. Dre", "X"));
+    }
+
+    #[test]
+    fn spotdl_args_pin_bgutil_and_numbering() {
+        let args = spotdl_args(
+            "https://open.spotify.com/album/x",
+            Path::new("/o"),
+            "http://b:4416",
+            None,
+        );
+        assert!(args.contains(&"--lyrics".to_string()));
+        assert!(args.iter().any(|a| a.contains("base_url=http://b:4416")));
+        assert!(!args.contains(&"--use-official-api".to_string()));
+        assert!(args.last().unwrap().starts_with("/o/{track-number}. "));
+    }
+
+    #[test]
+    fn spotdl_args_use_official_api_when_creds_set() {
+        let creds = ("id".to_string(), "secret".to_string());
+        let args = spotdl_args(
+            "https://open.spotify.com/track/x",
+            Path::new("/o"),
+            "http://b",
+            Some(&creds),
+        );
+        let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert!(pos("--use-official-api") < pos("--client-id"));
+        assert_eq!(args[pos("--client-id") + 1], "id");
+        assert_eq!(args[pos("--client-secret") + 1], "secret");
     }
 
     #[test]
