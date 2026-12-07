@@ -3,6 +3,10 @@ name = "cake"
 version = "0.1.0"
 edition = "2024"
 
+[profile.release]
+# Smaller final image and faster pulls; LTO is left off so builds stay fast.
+strip = true
+
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"

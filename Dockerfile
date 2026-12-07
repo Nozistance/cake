@@ -4,12 +4,23 @@ WORKDIR /app
 
 RUN apk add --no-cache musl-dev cmake make perl
 
+# Dependencies get their own layer: it is rebuilt only when Cargo.toml/Cargo.lock
+# change, and cache-to=type=gha carries it between CI runs. A target cache mount
+# would not be exported there, so target/ has to live in the layer.
 COPY Cargo.toml Cargo.lock ./
-COPY src src
-
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    cargo build --release && cp target/release/cake /cake
+    mkdir src && echo 'fn main() {}' > src/main.rs \
+ && cargo build --release --locked \
+ && rm -rf src
+
+COPY src src
+# COPY keeps older mtimes than the dummy build, so cargo would call the crate
+# fresh and ship the dummy binary. Touch the sources to force the real build;
+# dependencies stay compiled in the layer above.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    find src -type f -exec touch {} + \
+ && cargo build --release --locked \
+ && cp target/release/cake /cake
 
 FROM alpine:3
 
@@ -33,8 +44,7 @@ RUN apk add --no-cache python3 py3-pip ffmpeg ca-certificates nodejs \
 
 COPY --from=build /cake /app/cake
 COPY python/ytdlp.py /app/ytdlp.py
-COPY python/spotdl_no_views.py /app/spotdl_no_views.py
-RUN chmod +x /app/spotdl_no_views.py
+COPY --chmod=755 python/spotdl_no_views.py /app/spotdl_no_views.py
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
